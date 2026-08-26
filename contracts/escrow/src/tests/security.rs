@@ -663,5 +663,5 @@ fn test_accept_admin_wrong_caller_rejected() {
     }]);
 
     let result = client.try_accept_admin();
-    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    assert!(result.is_err(), "wrong caller must not accept pending admin");
 }

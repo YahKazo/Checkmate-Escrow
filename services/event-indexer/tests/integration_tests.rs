@@ -1,8 +1,23 @@
 use axum::body::to_bytes;
 use axum::http::{Request, StatusCode};
+use chrono::Utc;
+use event_indexer::api::{build_router, ApiResponse};
+use event_indexer::cache::EventCache;
+use event_indexer::db::Database;
+use event_indexer::rpc::SorobanRpcClient;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use rusqlite::Connection;
+use tower::util::ServiceExt;
+
+fn test_app() -> axum::Router {
+    let db = Arc::new(Database::new(":memory:").unwrap());
+    db.init_schema().unwrap();
+    let cache = Arc::new(RwLock::new(EventCache::new(100)));
+    let rpc = Arc::new(SorobanRpcClient::new("http://localhost").unwrap());
+
+    build_router(db, cache, rpc)
+}
 
 /// Verifies that total_event_count returns the real row count from the events table.
 /// Mirrors the logic in db.rs so the test is self-contained for a binary crate.

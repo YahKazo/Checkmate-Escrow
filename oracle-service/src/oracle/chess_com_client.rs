@@ -5,9 +5,12 @@ use contracts_oracle::types::Winner;
 
 use reqwest::Client;
 use serde::Deserialize;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use super::errors::ChessComError;
+
+const MAX_RETRIES: u32 = 3;
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChessComGameResult {
@@ -28,6 +31,7 @@ pub struct ChessComGameResult {
 pub struct ChessComClient {
     http: Client,
     api_base: String,
+    api_key: Arc<RwLock<Option<String>>>,
     min_spacing: Duration,
     last_request: Arc<Mutex<Instant>>,
 }
@@ -67,9 +71,20 @@ impl ChessComClient {
         Ok(Self {
             http,
             api_base,
+            api_key: Arc::new(RwLock::new(Self::load_api_key())),
             min_spacing,
             last_request: Arc::new(Mutex::new(Instant::now() - min_spacing)),
         })
+    }
+
+    fn load_api_key() -> Option<String> {
+        std::env::var("CHESSDOTCOM_API_KEY")
+            .ok()
+            .filter(|key| !key.is_empty())
+    }
+
+    async fn reload_api_key(&self) {
+        *self.api_key.write().await = Self::load_api_key();
     }
 
     pub fn validate_game_id(game_id: &str) -> Result<(), ChessComError> {
@@ -104,13 +119,44 @@ impl ChessComClient {
             game_id
         );
 
-        let resp = self.http.get(url).send().await.map_err(|e| {
-            if e.is_timeout() {
-                ChessComError::Timeout
-            } else {
-                ChessComError::Http(e)
+        let mut retry_count = 0;
+        let mut auth_retry_count = 0;
+        let resp = loop {
+            let api_key = self.api_key.read().await.clone();
+            let request = self.http.get(&url);
+            let request = match api_key {
+                Some(api_key) => request.bearer_auth(api_key),
+                None => request,
+            };
+            let resp = request.send().await.map_err(|e| {
+                if e.is_timeout() {
+                    ChessComError::Timeout
+                } else {
+                    ChessComError::Http(e)
+                }
+            })?;
+
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && auth_retry_count == 0 {
+                auth_retry_count += 1;
+                self.reload_api_key().await;
+                continue;
             }
-        })?;
+
+            if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || retry_count >= MAX_RETRIES {
+                break resp;
+            }
+
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .unwrap_or_else(|| INITIAL_BACKOFF * 2u32.pow(retry_count));
+
+            retry_count += 1;
+            tokio::time::sleep(retry_after).await;
+        };
 
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
